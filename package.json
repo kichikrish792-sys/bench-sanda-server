@@ -1,0 +1,13 @@
+{
+  "name": "bench-sanda-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bench Sanda: Pen Legends \u2014 public multiplayer room relay server (zero dependencies)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
