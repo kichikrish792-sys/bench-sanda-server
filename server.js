@@ -226,3 +226,15 @@ server.listen(PORT, "0.0.0.0", () => {
   }
   console.log("  Keep this window open while playing. Close it to stop.");
 });
+
+// --- Self-ping: keep the free server awake during play hours (06:00–02:00 IST) ---
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || "https://bench-sanda-server.onrender.com";
+setInterval(() => {
+  try {
+    const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+    const h = now.getHours();
+    if (h >= 6 || h < 2) {
+      require("https").get(SELF_URL + "/health", (res) => { res.resume(); }).on("error", () => {});
+    }
+  } catch (e) { /* ignore */ }
+}, 10 * 60 * 1000);
