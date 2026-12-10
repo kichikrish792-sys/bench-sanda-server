@@ -7,6 +7,12 @@
  * - WebSocket (RFC 6455) room relay: clients join a room with
  *   {_join:true, code, peerId}; every other message is relayed verbatim
  *   to all OTHER sockets in the same room.
+ * - Quick Match matchmaking: {_qm_join:true, stake, peerId, name} queues
+ *   the peer per stake (100/200/500/1000); when two peers wait on the same
+ *   stake the server sends each {_qm_matched:true, code, stake, opponent,
+ *   host} and the clients join that room themselves via _join.
+ *   {_qm_cancel:true, peerId} (or a disconnect) removes a peer from all
+ *   queues. QM messages are handled by the server, never relayed.
  * - If an app-game folder sits next to this folder it also serves the game
  *   over HTTP (handy for browser testing); the app itself does not need it.
  */
@@ -120,6 +126,52 @@ function removeFromRoom(sock) {
   sock._roomCode = null;
 }
 
+/* ---------------- Quick Match matchmaking ---------------- */
+const QM_STAKES = [100, 200, 500, 1000];
+const qmQueues = new Map(); // stake -> Array<{sock, peerId, name}> (FIFO)
+const QM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function qmRemovePeer(peerId, sock) {
+  for (const stake of QM_STAKES) {
+    const q = qmQueues.get(stake);
+    if (!q) continue;
+    const kept = q.filter(e => e.sock !== sock && (!peerId || e.peerId !== peerId));
+    if (kept.length !== q.length) {
+      qmQueues.set(stake, kept);
+      console.log(`[qm] peer ${peerId || "?"} removed from stake ${stake} queue`);
+    }
+  }
+}
+
+function qmSend(sock, obj) {
+  if (sock && !sock.destroyed) {
+    try { sock.write(encodeFrame(JSON.stringify(obj))); } catch (e) {}
+  }
+}
+
+function qmTryMatch(stake) {
+  const q = (qmQueues.get(stake) || []).filter(e => !e.sock.destroyed);
+  qmQueues.set(stake, q);
+  while (q.length >= 2) {
+    const first = q.shift();
+    const second = q.shift();
+    let suffix = "";
+    for (let i = 0; i < 4; i++) suffix += QM_CODE_CHARS[crypto.randomInt(QM_CODE_CHARS.length)];
+    const code = "QM" + suffix;
+    qmSend(first.sock, {
+      _qm_matched: true, code, stake,
+      opponent: { name: second.name, peerId: second.peerId },
+      host: true
+    });
+    qmSend(second.sock, {
+      _qm_matched: true, code, stake,
+      opponent: { name: first.name, peerId: first.peerId },
+      host: false
+    });
+    console.log(`[qm] matched ${first.peerId} (host) vs ${second.peerId} @ stake ${stake} -> room ${code}`);
+  }
+}
+
 function handleWsMessage(sock, raw) {
   let msg = null;
   try { msg = JSON.parse(raw); } catch (e) { /* malformed JSON: ignore */ }
@@ -130,6 +182,27 @@ function handleWsMessage(sock, raw) {
     if (!rooms.has(msg.code)) rooms.set(msg.code, new Set());
     rooms.get(msg.code).add(sock);
     console.log(`[room ${msg.code}] peer ${sock._peerId} joined (${rooms.get(msg.code).size} in room)`);
+    return;
+  }
+  if (msg && msg._qm_join === true) {
+    const stake = Number(msg.stake);
+    const peerId = typeof msg.peerId === "string" ? msg.peerId : "";
+    if (peerId && QM_STAKES.includes(stake)) {
+      qmRemovePeer(peerId, sock); // re-join replaces any previous queue entry
+      sock._qmPeerId = peerId;
+      if (!qmQueues.has(stake)) qmQueues.set(stake, []);
+      qmQueues.get(stake).push({
+        sock, peerId,
+        name: typeof msg.name === "string" ? msg.name : ""
+      });
+      console.log(`[qm] peer ${peerId} queued @ stake ${stake} (${qmQueues.get(stake).length} waiting)`);
+      qmTryMatch(stake);
+    }
+    return; // invalid stakes are ignored; QM messages are never relayed
+  }
+  if (msg && msg._qm_cancel === true) {
+    const peerId = typeof msg.peerId === "string" ? msg.peerId : (sock._qmPeerId || "");
+    qmRemovePeer(peerId, sock);
     return;
   }
   // Relay verbatim to all OTHER sockets in the same room
@@ -205,7 +278,10 @@ server.on("upgrade", (req, socket, head) => {
     }
   });
 
-  const cleanup = () => removeFromRoom(socket);
+  const cleanup = () => {
+    removeFromRoom(socket);
+    qmRemovePeer(socket._qmPeerId || "", socket);
+  };
   socket.on("close", cleanup);
   socket.on("error", cleanup);
 });
@@ -227,13 +303,13 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log("  Keep this window open while playing. Close it to stop.");
 });
 
-// --- Self-ping: keep the free server awake during play hours (06:00–02:00 IST) ---
+// --- Self-ping: keep the free server awake during play hours (07:00–02:00 IST, 19 hrs) ---
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || "https://bench-sanda-server.onrender.com";
 setInterval(() => {
   try {
     const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
     const h = now.getHours();
-    if (h >= 6 || h < 2) {
+    if (h >= 7 || h < 2) {
       require("https").get(SELF_URL + "/health", (res) => { res.resume(); }).on("error", () => {});
     }
   } catch (e) { /* ignore */ }
